@@ -1,1 +1,73 @@
+name: truman-linux
 
+# Linux runner for Truman TOI-style re-render (llvmpipe is Linux-only).
+# Secrets (Settings > Secrets and variables > Actions), never in this file:
+#   TAILSCALE_AUTH_KEY  reusable key
+#   SSH_PUBLIC_KEY      Muse public key line (appended, never overwrites)
+# No RDP, no password, no irm paste. Muse SSHes in over Tailscale.
+
+on:
+  workflow_dispatch:
+    inputs:
+      session_minutes:
+        description: "Session length in minutes (max 345)"
+        required: true
+        default: "330"
+      hostname:
+        description: "Tailscale hostname"
+        required: true
+        default: "truman-linux"
+
+jobs:
+  worker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - name: Show measured specs
+        run: |
+          hostname; nproc; free -h; df -h /
+          google-chrome --version || chromium --version || echo "no chrome yet"
+          node --version; python3 --version
+
+      - name: Install render deps (Xvfb + Mesa llvmpipe + sshd)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq xvfb libgl1-mesa-dri mesa-utils openssh-server ffmpeg > /dev/null
+          echo "llvmpipe check:"
+          LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a glxinfo -B 2>/dev/null | grep -i "renderer" || echo "glxinfo renderer line missing - Muse verifies via Chrome renderer string"
+
+      - name: SSH append-only key
+        env:
+          SSH_PUBLIC_KEY: ${{ secrets.SSH_PUBLIC_KEY }}
+        run: |
+          test -n "$SSH_PUBLIC_KEY" || { echo "Missing secret SSH_PUBLIC_KEY"; exit 1; }
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          touch ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys
+          grep -qxF "$SSH_PUBLIC_KEY" ~/.ssh/authorized_keys || echo "$SSH_PUBLIC_KEY" >> ~/.ssh/authorized_keys
+          sudo service ssh start || sudo systemctl start ssh
+          echo "ssh user: $(whoami)  home: $HOME"
+
+      - name: Join Tailscale
+        env:
+          TS_AUTH_KEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
+          TS_HOSTNAME: ${{ inputs.hostname }}
+        run: |
+          test -n "$TS_AUTH_KEY" || { echo "Missing secret TAILSCALE_AUTH_KEY"; exit 1; }
+          curl -fsSL https://tailscale.com/install.sh | sh
+          sudo tailscale up --authkey="$TS_AUTH_KEY" --hostname="$TS_HOSTNAME" --accept-routes
+          echo "TAILSCALE IP:"
+          tailscale ip -4
+          tailscale status | head -5
+
+      - name: Keep alive
+        env:
+          MINUTES: ${{ inputs.session_minutes }}
+        run: |
+          case "$MINUTES" in ''|*[!0-9]*) echo "minutes must be a number"; exit 1;; esac
+          if [ "$MINUTES" -gt 345 ]; then MINUTES=345; fi
+          echo "Alive $MINUTES min. Send Muse the Tailscale IP above + user $(whoami)."
+          end=$(( $(date +%s) + MINUTES * 60 ))
+          while [ "$(date +%s)" -lt "$end" ]; do
+            echo "$(date -u +%H:%M:%S) alive, frames dir:"; ls ~/frames-toi 2>/dev/null | wc -l || true
+            sleep 600
+          done
